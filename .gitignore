@@ -1,5 +1,7 @@
 # Ambiente virtual
 .venv/
+.venv-*/
+venv
 
 # Cache Python
 __pycache__/
@@ -7,6 +9,7 @@ __pycache__/
 
 # Banco de dados
 database/*.db
+database/*.db-*
 
 # Variáveis de ambiente e credenciais
 .env
