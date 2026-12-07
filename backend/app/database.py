@@ -1,9 +1,10 @@
 
 import sqlite3
 import uuid
+import json
 
 from contextlib import contextmanager
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone
 from pathlib import Path
 
 
@@ -48,7 +49,7 @@ def get_connection():
 
 def init_db():
     """
-    Cria a tabela tasks e a tabela task_queue caso elas ainda não existam.
+    Cria a tabelas tasks e outbox caso ainda não existam.
     """
 
     with get_connection() as connection:
@@ -81,26 +82,60 @@ def init_db():
             )
         """)
         
+        
         connection.execute("""
-            CREATE TABLE IF NOT EXISTS task_queue (
-                queue_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                task_id TEXT NOT NULL UNIQUE,
-                queued_at TEXT NOT NULL,
+            CREATE TABLE IF NOT EXISTS outbox (
+                event_id TEXT PRIMARY KEY,
 
-                FOREIGN KEY (task_id)
+                task_id TEXT NOT NULL,
+
+                event_type TEXT NOT NULL,
+
+                payload TEXT NOT NULL,
+
+                status TEXT NOT NULL DEFAULT 'pending'
+                    CHECK(status IN ('pending', 'published')),
+
+                attempt_count INTEGER NOT NULL DEFAULT 0,
+
+                last_error TEXT,
+
+                created_at TEXT NOT NULL,
+
+                published_at TEXT,
+
+                FOREIGN KEY(task_id)
                     REFERENCES tasks(id)
-                    ON DELETE CASCADE
+                    ON DELETE RESTRICT
             )
         """)
 
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS idx_outbox_status_created
+            ON outbox(status, created_at)
+        """)
+
+
 
 def create_task(input_text, operation):
+    """
+    Cria uma tarefa e seu evento Outbox na mesma transação.
+    """
+
     task_id = str(uuid.uuid4())
+    event_id = str(uuid.uuid4())
+
     now = datetime.now(timezone.utc).isoformat()
+
+    payload = json.dumps({
+        "event_id": event_id,
+        "event_type": "task.created",
+        "task_id": task_id
+    }, ensure_ascii=False)
 
     with get_connection() as connection:
 
-        # 1. Cria o registro principal da tarefa
+        # 1. Registra a tarefa.
         connection.execute("""
             INSERT INTO tasks (
                 id,
@@ -122,19 +157,27 @@ def create_task(input_text, operation):
             now
         ))
 
-        # 2. Cria a mensagem correspondente na fila
+        # 2. Registra o evento Outbox.
         connection.execute("""
-            INSERT INTO task_queue (
+            INSERT INTO outbox (
+                event_id,
                 task_id,
-                queued_at
+                event_type,
+                payload,
+                status,
+                created_at
             )
-            VALUES (?, ?)
+            VALUES (?, ?, ?, ?, ?, ?)
         """, (
+            event_id,
             task_id,
+            "task.created",
+            payload,
+            "pending",
             now
         ))
 
-        # 3. Recupera o registro criado
+        # 3. Recupera a tarefa criada.
         task = connection.execute("""
             SELECT *
             FROM tasks
@@ -143,6 +186,72 @@ def create_task(input_text, operation):
 
         return dict(task)
 
+def listar_eventos_pendentes(limite=10):
+    """
+    Retorna os eventos que aguardam publicação.
+    """
+
+    if not 1 <= limite <= 100:
+        raise ValueError(
+            "O limite deve estar entre 1 e 100."
+        )
+
+    with get_connection() as connection:
+
+        eventos = connection.execute("""
+            SELECT *
+            FROM outbox
+            WHERE status = 'pending'
+            ORDER BY created_at ASC, event_id ASC
+            LIMIT ?
+        """, (limite,)).fetchall()
+
+    return [dict(evento) for evento in eventos]
+
+def marcar_evento_publicado(event_id):
+    """
+    Marca um evento como publicado no SQS.
+    """
+
+    now = datetime.now(timezone.utc).isoformat()
+
+    with get_connection() as connection:
+
+        cursor = connection.execute("""
+            UPDATE outbox
+            SET
+                status = 'published',
+                published_at = ?,
+                last_error = NULL
+            WHERE event_id = ?
+              AND status = 'pending'
+        """, (
+            now,
+            event_id
+        ))
+
+        return cursor.rowcount == 1
+    
+def registrar_falha_publicacao(event_id, erro):
+    """
+    Registra uma falha e incrementa as tentativas de publicação.
+    """
+
+    with get_connection() as connection:
+
+        cursor = connection.execute("""
+            UPDATE outbox
+            SET
+                attempt_count = attempt_count + 1,
+                last_error = ?
+            WHERE event_id = ?
+              AND status = 'pending'
+        """, (
+            str(erro),
+            event_id
+        ))
+
+        return cursor.rowcount == 1
 
 def get_task(task_id):
     """
@@ -211,128 +320,3 @@ def list_tasks():
         """).fetchall()
 
     return [dict(task) for task in tasks]
-'''
-def claim_next_task():
-    with get_connection() as connection:
-        connection.execute("BEGIN IMMEDIATE")
-
-        task = connection.execute("""
-            SELECT *
-            FROM tasks
-            WHERE status = 'pending'
-            ORDER BY created_at ASC
-            LIMIT 1
-        """).fetchone()
-
-        if task is None:
-            return None
-
-        task_id = task["id"]
-
-        now = datetime.now(timezone.utc).isoformat()
-
-        connection.execute("""
-            UPDATE tasks
-            SET status = 'processing',
-                updated_at = ?
-            WHERE id = ?
-              AND status = 'pending'
-        """, (now, task_id))
-
-        claimed_task = connection.execute("""
-            SELECT *
-            FROM tasks
-            WHERE id = ?
-        """, (task_id,)).fetchone()
-
-        return dict(claimed_task)
-'''    
-def claim_next_queued_task():
-    with get_connection() as connection:
-        connection.execute("BEGIN IMMEDIATE")
-
-        message = connection.execute("""
-            SELECT q.queue_id, q.task_id
-            FROM task_queue AS q
-            JOIN tasks AS t ON t.id = q.task_id
-            WHERE t.status = 'pending'
-            ORDER BY q.queue_id ASC
-            LIMIT 1
-        """).fetchone()
-
-        if message is None:
-            return None
-
-        task_id = message["task_id"]
-        now = datetime.now(timezone.utc).isoformat()
-
-        updated = connection.execute("""
-            UPDATE tasks
-            SET status = 'processing',
-                updated_at = ?
-            WHERE id = ?
-              AND status = 'pending'
-        """, (now, task_id))
-
-        if updated.rowcount != 1:
-            return None
-
-        connection.execute("""
-            DELETE FROM task_queue
-            WHERE queue_id = ?
-        """, (message["queue_id"],))
-
-        task = connection.execute("""
-            SELECT *
-            FROM tasks
-            WHERE id = ?
-        """, (task_id,)).fetchone()
-
-        return dict(task)
-    
-def recover_stale_tasks(stale_after_seconds=60):
-    """
-    Recupera tarefas que permaneceram em processamento
-    por mais tempo do que o limite estabelecido.
-    """
-
-    now = datetime.now(timezone.utc)
-    cutoff = now - timedelta(seconds=stale_after_seconds)
-
-    now_string = now.isoformat()
-    cutoff_string = cutoff.isoformat()
-
-    recovered_count = 0
-
-    with get_connection() as connection:
-        connection.execute("BEGIN IMMEDIATE")
-
-        stale_tasks = connection.execute("""
-            SELECT id
-            FROM tasks
-            WHERE status = 'processing'
-              AND updated_at < ?
-        """, (cutoff_string,)).fetchall()
-
-        for task in stale_tasks:
-            task_id = task["id"]
-
-            connection.execute("""
-                UPDATE tasks
-                SET status = 'pending',
-                    updated_at = ?
-                WHERE id = ?
-                  AND status = 'processing'
-            """, (now_string, task_id))
-
-            connection.execute("""
-                INSERT OR IGNORE INTO task_queue (
-                    task_id,
-                    queued_at
-                )
-                VALUES (?, ?)
-            """, (task_id, now_string))
-
-            recovered_count += 1
-
-    return recovered_count

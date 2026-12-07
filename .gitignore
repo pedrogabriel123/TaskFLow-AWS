@@ -1,3 +1,6 @@
+# Configurações privadas do ambiente
+.env
+
 # Ambiente virtual
 .venv/
 .venv-*/
