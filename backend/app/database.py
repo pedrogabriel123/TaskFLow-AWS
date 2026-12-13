@@ -1,17 +1,28 @@
-
+import os
 import sqlite3
 import uuid
 import json
 
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
 
-# Localização do banco de dados
+
+# Localização padrão do banco durante o desenvolvimento.
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-DATABASE_DIR = PROJECT_ROOT / "database"
-DATABASE_PATH = DATABASE_DIR / "tasks.db"
+DATABASE_DIR_LOCAL = PROJECT_ROOT / "database"
+
+# Permite definir um caminho externo para o banco na implantação.
+DATABASE_PATH = Path(
+    os.getenv(
+        "TASKFLOW_DATABASE_PATH",
+        str(DATABASE_DIR_LOCAL / "tasks.db")
+    )
+).expanduser()
+
+DATABASE_DIR = DATABASE_PATH.parent
+
 
 
 # Estados permitidos para uma tarefa
@@ -56,32 +67,21 @@ def init_db():
 
         connection.execute("""
             CREATE TABLE IF NOT EXISTS tasks (
-
                 id TEXT PRIMARY KEY,
-
                 input_text TEXT NOT NULL,
-
                 operation TEXT NOT NULL,
-
-                status TEXT NOT NULL
-                    CHECK (
-                        status IN (
-                            'pending',
-                            'processing',
-                            'completed',
-                            'failed'
-                        )
-                    ),
-
+                status TEXT NOT NULL CHECK(
+                    status IN ('pending', 'processing', 'completed', 'failed')
+                ),
                 result TEXT,
-
+                execution_token TEXT,
+                processing_started_at TEXT,
+                lease_expires_at TEXT,
+                attempt_count INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL,
-
                 updated_at TEXT NOT NULL
-
             )
         """)
-        
         
         connection.execute("""
             CREATE TABLE IF NOT EXISTS outbox (
@@ -271,41 +271,6 @@ def get_task(task_id):
 
     return dict(task)
 
-
-def update_task(task_id, status, result=None):
-    """
-    Atualiza o estado e o resultado de uma tarefa.
-    """
-
-    if status not in TASK_STATUSES:
-        raise ValueError("Estado de tarefa inválido.")
-
-    current_time = datetime.now(
-        timezone.utc
-    ).isoformat()
-
-    with get_connection() as connection:
-
-        cursor = connection.execute("""
-            UPDATE tasks
-            SET
-                status = ?,
-                result = ?,
-                updated_at = ?
-            WHERE id = ?
-        """, (
-            status,
-            result,
-            current_time,
-            task_id
-        ))
-
-        if cursor.rowcount == 0:
-            return None
-
-    return get_task(task_id)
-
-
 def list_tasks():
     """
     Retorna todas as tarefas, da mais recente para a mais antiga.
@@ -320,3 +285,247 @@ def list_tasks():
         """).fetchall()
 
     return [dict(task) for task in tasks]
+
+
+def iniciar_execucao(
+    task_id: str,
+    execution_token: str,
+    lease_seconds: int = 120
+):
+    """
+    Tenta assumir uma tarefa para processamento.
+
+    Uma tarefa pode ser assumida quando:
+    - Está pendente; ou
+    - Está em processamento, mas sua lease expirou.
+
+    Retorna a tarefa atualizada ou None se ela não existir.
+    """
+
+    if lease_seconds <= 0:
+        raise ValueError("A duração da lease deve ser positiva.")
+
+    agora = datetime.now(timezone.utc)
+    agora_iso = agora.isoformat(timespec="microseconds")
+    expiracao_iso = (
+        agora + timedelta(seconds=lease_seconds)
+    ).isoformat(timespec="microseconds")
+
+    with get_connection() as connection:
+
+        connection.execute("""
+            UPDATE tasks
+            SET
+                status = 'processing',
+                execution_token = ?,
+                processing_started_at = ?,
+                lease_expires_at = ?,
+                attempt_count = attempt_count + 1,
+                updated_at = ?
+            WHERE id = ?
+              AND (
+                    status = 'pending'
+                    OR (
+                        status = 'processing'
+                        AND (
+                            lease_expires_at IS NULL
+                            OR lease_expires_at <= ?
+                        )
+                    )
+              )
+        """, (
+            execution_token,
+            agora_iso,
+            expiracao_iso,
+            agora_iso,
+            task_id,
+            agora_iso
+        ))
+
+        tarefa = connection.execute("""
+            SELECT *
+            FROM tasks
+            WHERE id = ?
+        """, (task_id,)).fetchone()
+
+    if tarefa is None:
+        return None
+
+    return dict(tarefa)
+
+
+def renovar_lease(
+    task_id: str,
+    execution_token: str,
+    lease_seconds: int = 120
+) -> bool:
+    """
+    Renova a autorização de uma execução ainda válida.
+    """
+
+    if lease_seconds <= 0:
+        raise ValueError("A duração da lease deve ser positiva.")
+
+    agora = datetime.now(timezone.utc)
+    agora_iso = agora.isoformat(timespec="microseconds")
+    nova_expiracao = (
+        agora + timedelta(seconds=lease_seconds)
+    ).isoformat(timespec="microseconds")
+
+    with get_connection() as connection:
+
+        cursor = connection.execute("""
+            UPDATE tasks
+            SET
+                lease_expires_at = ?,
+                updated_at = ?
+            WHERE id = ?
+              AND status = 'processing'
+              AND execution_token = ?
+              AND lease_expires_at > ?
+        """, (
+            nova_expiracao,
+            agora_iso,
+            task_id,
+            execution_token,
+            agora_iso
+        ))
+
+        return cursor.rowcount == 1
+
+
+def concluir_tarefa(
+    task_id: str,
+    execution_token: str,
+    result: str
+) -> bool:
+    """
+    Conclui uma tarefa somente se o token ainda estiver autorizado.
+    """
+
+    agora = datetime.now(timezone.utc).isoformat(
+        timespec="microseconds"
+    )
+
+    with get_connection() as connection:
+
+        cursor = connection.execute("""
+            UPDATE tasks
+            SET
+                status = 'completed',
+                result = ?,
+                execution_token = NULL,
+                processing_started_at = NULL,
+                lease_expires_at = NULL,
+                updated_at = ?
+            WHERE id = ?
+              AND status = 'processing'
+              AND execution_token = ?
+              AND lease_expires_at > ?
+        """, (
+            result,
+            agora,
+            task_id,
+            execution_token,
+            agora
+        ))
+
+        return cursor.rowcount == 1
+
+
+def falhar_tarefa(
+    task_id: str,
+    execution_token: str,
+    erro: str
+) -> bool:
+    """
+    Registra uma falha definitiva da tarefa.
+
+    Somente a execução autorizada pode registrar a falha.
+    """
+
+    agora = datetime.now(timezone.utc).isoformat(
+        timespec="microseconds"
+    )
+
+    with get_connection() as connection:
+
+        cursor = connection.execute("""
+            UPDATE tasks
+            SET
+                status = 'failed',
+                result = ?,
+                execution_token = NULL,
+                processing_started_at = NULL,
+                lease_expires_at = NULL,
+                updated_at = ?
+            WHERE id = ?
+              AND status = 'processing'
+              AND execution_token = ?
+              AND lease_expires_at > ?
+        """, (
+            erro,
+            agora,
+            task_id,
+            execution_token,
+            agora
+        ))
+
+        return cursor.rowcount == 1
+
+
+
+def liberar_execucao(
+    task_id: str,
+    execution_token: str
+) -> bool:
+    """
+    Libera uma execução após uma falha transitória.
+
+    Somente a execução que ainda possui uma lease válida
+    pode liberar a tarefa para uma nova tentativa.
+    """
+
+    agora = datetime.now(timezone.utc).isoformat(
+        timespec="microseconds"
+    )
+
+    with get_connection() as connection:
+
+        cursor = connection.execute("""
+            UPDATE tasks
+            SET
+                status = 'pending',
+                execution_token = NULL,
+                processing_started_at = NULL,
+                lease_expires_at = NULL,
+                updated_at = ?
+            WHERE id = ?
+              AND status = 'processing'
+              AND execution_token = ?
+              AND lease_expires_at > ?
+        """, (
+            agora,
+            task_id,
+            execution_token,
+            agora
+        ))
+
+        return cursor.rowcount == 1
+    
+
+def verificar_conexao() -> bool:
+    """
+    Verifica se o banco SQLite está acessível.
+
+    Retorna True quando a conexão e a consulta são realizadas
+    com sucesso. Exceções são propagadas para a camada chamadora.
+    """
+
+    with get_connection() as connection:
+        connection.execute("SELECT 1").fetchone()
+
+    return True
+
+
+

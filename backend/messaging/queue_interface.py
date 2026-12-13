@@ -23,9 +23,22 @@ class InterfaceFila(Protocol):
     Define o contrato de comunicação com o sistema de mensageria.
     """
 
-    def publicar_mensagem(self, corpo: str) -> str:
+    def publicar_mensagem(
+        self,
+        corpo: str,
+        event_id: str,
+        task_id: str
+    ) -> str:
         """
         Publica uma mensagem na fila.
+
+        event_id:
+            Identificador único do evento Outbox.
+            Utilizado como chave de deduplicação no FIFO.
+
+        task_id:
+            Identificador da tarefa.
+            Utilizado como grupo de mensagens no FIFO.
 
         Retorna o identificador fornecido pelo serviço.
         """
@@ -62,5 +75,5 @@ class InterfaceFila(Protocol):
         """
         Altera o período durante o qual a mensagem permanece invisível.
         """
-        
+
         ...

@@ -4,6 +4,7 @@ import time
 
 from app.config import ConfiguracoesAWS
 from app.database import (
+    init_db,
     listar_eventos_pendentes,
     marcar_evento_publicado,
     registrar_falha_publicacao,
@@ -38,11 +39,15 @@ class Publicador:
         for evento in eventos:
             event_id = evento["event_id"]
 
+           
             # Primeira etapa: publicar no SQS.
             try:
                 id_mensagem = self.fila.publicar_mensagem(
-                    evento["payload"]
+                    corpo=evento["payload"],
+                    event_id=event_id,
+                    task_id=evento["task_id"]
                 )
+
             except Exception as erro:
                 logger.exception(
                     "Falha ao publicar o evento %s no SQS.",
@@ -51,6 +56,7 @@ class Publicador:
 
                 try:
                     registrar_falha_publicacao(event_id, erro)
+
                 except Exception:
                     logger.exception(
                         "Não foi possível registrar a falha do evento %s.",
@@ -58,6 +64,7 @@ class Publicador:
                     )
 
                 continue
+
 
             # Segunda etapa: registrar a publicação no SQLite.
             try:
@@ -98,6 +105,7 @@ class Publicador:
 
 
 def main() -> None:
+    init_db()
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(message)s",
@@ -108,6 +116,12 @@ def main() -> None:
     fila = SQSQueue(
         fila_url=configuracoes.fila_url,
         regiao_aws=configuracoes.regiao,
+        tipo_fila=configuracoes.tipo_fila
+    )
+    
+    logger.info(
+        "Modalidade SQS: %s",
+        configuracoes.tipo_fila.upper()
     )
 
     publicador = Publicador(fila=fila)

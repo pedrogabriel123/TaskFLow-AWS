@@ -1,3 +1,4 @@
+
 import boto3
 
 from botocore.exceptions import BotoCoreError, ClientError
@@ -11,29 +12,78 @@ from messaging.queue_interface import (
 class SQSQueue(InterfaceFila):
     """
     Implementação da InterfaceFila utilizando Amazon SQS.
+
+    Compatível com filas Standard e FIFO.
     """
 
     def __init__(
         self,
         fila_url: str,
-        regiao_aws: str
+        regiao_aws: str,
+        tipo_fila: str = "fifo"
     ):
         self.fila_url = fila_url
+        self.tipo_fila = tipo_fila.strip().lower()
+
+        if self.tipo_fila not in ("standard", "fifo"):
+            raise ValueError(
+                "O tipo de fila deve ser 'standard' ou 'fifo'."
+            )
+
+        nome_fila = fila_url.rstrip("/").split("/")[-1]
+        fila_e_fifo = nome_fila.endswith(".fifo")
+
+        if self.tipo_fila == "fifo" and not fila_e_fifo:
+            raise ValueError(
+                "A URL informada não corresponde a uma fila FIFO."
+            )
+
+        if self.tipo_fila == "standard" and fila_e_fifo:
+            raise ValueError(
+                "A URL informada corresponde a uma fila FIFO."
+            )
 
         self.cliente = boto3.client(
             "sqs",
             region_name=regiao_aws
         )
 
-    def publicar_mensagem(self, corpo: str) -> str:
+    def publicar_mensagem(
+        self,
+        corpo: str,
+        event_id: str,
+        task_id: str
+    ) -> str:
         """
         Publica uma mensagem na fila SQS.
+
+        Na modalidade FIFO, utiliza:
+        - event_id como identificador de deduplicação;
+        - task_id como identificador do grupo de mensagens.
+
+        Na modalidade Standard, esses parâmetros são omitidos.
         """
+
+        parametros = {
+            "QueueUrl": self.fila_url,
+            "MessageBody": corpo
+        }
+
+        if self.tipo_fila == "fifo":
+
+            if not event_id or not task_id:
+                raise ValueError(
+                    "FIFO exige event_id e task_id."
+                )
+
+            parametros.update({
+                "MessageGroupId": task_id,
+                "MessageDeduplicationId": event_id
+            })
 
         try:
             resposta = self.cliente.send_message(
-                QueueUrl=self.fila_url,
-                MessageBody=corpo
+                **parametros
             )
 
             return resposta["MessageId"]
@@ -74,7 +124,9 @@ class SQSQueue(InterfaceFila):
                 MaxNumberOfMessages=quantidade_maxima,
                 WaitTimeSeconds=tempo_espera,
                 VisibilityTimeout=tempo_visibilidade,
-                MessageSystemAttributeNames=["ApproximateReceiveCount"]
+                MessageSystemAttributeNames=[
+                    "ApproximateReceiveCount"
+                ]
             )
 
             mensagens = []
@@ -86,7 +138,7 @@ class SQSQueue(InterfaceFila):
                         recibo=mensagem["ReceiptHandle"],
                         corpo=mensagem["Body"],
                         tentativas_recebimento=int(
-                            mensagem.get["Attributes", {}].get(
+                            mensagem.get("Attributes", {}).get(
                                 "ApproximateReceiveCount",
                                 "1"
                             )
@@ -123,7 +175,7 @@ class SQSQueue(InterfaceFila):
         tempo_visibilidade: int
     ) -> None:
         """
-        Altera o tempo de invisibilidade de uma mensagem.
+        Altera o tempo de invisibilidade da mensagem.
         """
 
         if not 0 <= tempo_visibilidade <= 43200:

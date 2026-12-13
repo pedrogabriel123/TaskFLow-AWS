@@ -1,0 +1,32 @@
+
+[Unit]
+Description=TaskFlow AWS - API FastAPI
+Wants=network-online.target
+After=network-online.target
+RequiresMountsFor=/var/lib/taskflow
+
+[Service]
+Type=simple
+
+User=taskflow
+Group=taskflow
+
+WorkingDirectory=/opt/taskflow/backend
+
+EnvironmentFile=/etc/taskflow/taskflow.env
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+
+ExecStart=/opt/taskflow/.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000
+
+Restart=on-failure
+RestartSec=5
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/taskflow
+
+[Install]
+WantedBy=multi-user.target

@@ -3,7 +3,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
-from app.database import init_db
+from app.database import init_db, verificar_conexao
 from app.routes import router as tasks_router
 
 
@@ -47,6 +47,21 @@ def pagina_inicial():
 @app.get("/health")
 def verificar_saude():
 
-    return {
-        "status": "healthy"
-    }
+    try:
+        verificar_conexao()
+
+        return {
+            "status": "healthy",
+            "database": "connected"
+        }
+
+    except Exception:
+        from fastapi import HTTPException
+
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "status": "unhealthy",
+                "database": "unavailable"
+            }
+        )

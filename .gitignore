@@ -1,25 +1,28 @@
-# Configurações privadas do ambiente
-.env
 
-# Ambiente virtual
+# Configurações privadas
+.env
+.env.*
+!.env.example
+
+# Ambientes virtuais
 .venv/
 .venv-*/
-venv
+venv/
 
 # Cache Python
 __pycache__/
 *.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
 
-# Banco de dados
+# Banco de dados local
 database/*.db
 database/*.db-*
-
-# Variáveis de ambiente e credenciais
-.env
-.env.*
-
+ 
 # Configurações locais
 .vscode/
 
-# Arquivos temporários
+# Arquivos temporários e logs
 *.log
+*.tmp
