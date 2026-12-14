@@ -83,6 +83,8 @@ def init_db():
             )
         """)
         
+        """Cria a tabela outbox para armazenar eventos de tarefas"""
+        
         connection.execute("""
             CREATE TABLE IF NOT EXISTS outbox (
                 event_id TEXT PRIMARY KEY,
